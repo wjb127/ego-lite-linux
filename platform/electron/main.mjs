@@ -129,8 +129,29 @@ const PROFILE_STORAGE_ROOT = resolve(
 const PROFILE_REGISTRY_PATH = join(PROFILE_STORAGE_ROOT, "profiles.json");
 const PROFILE_MANAGER_ENABLED =
   !process.env.EGO_LITE_PROFILE_DIR && !CLI_MODE && !CLI_PROFILE_MIGRATION;
+// A second ego install can point every default-profile launch at one shared
+// browser profile through the same config file the CLI host reads.
+const SHARED_BROWSER_PROFILE = (() => {
+  if (process.env.EGO_LITE_PROFILE_DIR) return null;
+  if (ACTIVE_PROFILE_ID !== "default" || SERVER_NAME !== "default") return null;
+  try {
+    const configPath = resolve(
+      process.env.EGO_LITE_CONFIG ||
+        join(
+          process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
+          "ego-lite",
+          "config.json",
+        ),
+    );
+    const value = JSON.parse(readFileSync(configPath, "utf8"))?.browserProfileDir;
+    return typeof value === "string" && value ? resolve(value) : null;
+  } catch {
+    return null;
+  }
+})();
 const PROFILE_DIR = resolve(
   process.env.EGO_LITE_PROFILE_DIR ||
+    SHARED_BROWSER_PROFILE ||
     (ACTIVE_PROFILE_ID === "default"
       ? join(PROFILE_STORAGE_ROOT, "chromium-profile")
       : join(

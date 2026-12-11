@@ -13,7 +13,14 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { constants, existsSync, realpathSync } from "node:fs";
+import {
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -82,6 +89,46 @@ function defaultStatePath(serverName, profileId = DEFAULT_PROFILE_ID) {
     profileDataRoot(DEFAULT_STATE_ROOT, serverName, profileId),
     "task-spaces.json",
   );
+}
+
+const CONFIG_PATH = resolve(
+  process.env.EGO_LITE_CONFIG || join(DEFAULT_PROFILE_ROOT, "config.json"),
+);
+
+function readConfig() {
+  try {
+    const parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeConfig(patch) {
+  const config = { ...readConfig(), ...patch };
+  for (const key of Object.keys(config)) {
+    if (config[key] === null || config[key] === undefined) delete config[key];
+  }
+  mkdirSync(dirname(CONFIG_PATH), { recursive: true });
+  writeFileSync(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
+}
+
+// The browser profile is resolved once here so a second ego install (such as
+// an older ~/.ego-browser profile) can be shared instead of forked. The
+// configured directory only applies to the default server and profile, so
+// `--profile` and `--server-name` stay isolated as before.
+function browserProfileDir(serverName, profileId = DEFAULT_PROFILE_ID) {
+  if (process.env.EGO_LITE_PROFILE_DIR) return process.env.EGO_LITE_PROFILE_DIR;
+  const configured = readConfig().browserProfileDir;
+  if (
+    typeof configured === "string" &&
+    configured &&
+    serverName === DEFAULT_SERVER_NAME &&
+    profileId === DEFAULT_PROFILE_ID
+  ) {
+    return resolve(configured);
+  }
+  return defaultProfileDir(serverName, profileId);
 }
 const MIGRATED_TABS_FILE = "ego-lite-migrated-tabs.json";
 const HOST_VERSION = "linux-host/0.4.0";
@@ -595,6 +642,8 @@ Commands:
   ego-browser --profile NAME
   ego-browser --server-name NAME
   ego-browser --migrate-profile [--from PATH]
+  ego-browser --set-browser-profile PATH
+  ego-browser --clear-browser-profile
   ego-browser nodejs [--sdk-path PATH]
 
 Environment:
@@ -603,6 +652,7 @@ Environment:
   EGO_LITE_PROFILE_ROOT        Root directory for Linux browser profiles
   EGO_LITE_SERVER_NAME         Named browser instance (default: default)
   EGO_LITE_PROFILE_DIR         Persistent browser profile directory
+  EGO_LITE_CONFIG              Config file (default: <profile root>/config.json)
   EGO_LITE_HEADLESS=1          Run Chromium headlessly (useful in CI)
   EGO_BROWSER_AGENT_WORKSPACE  Skill workspace used by the SDK
 
@@ -2937,9 +2987,7 @@ async function migrateProfile(
   profileId = DEFAULT_PROFILE_ID,
 ) {
   const source = await resolveMigrationSource(sourcePath);
-  const targetUserDataDir = resolve(
-    process.env.EGO_LITE_PROFILE_DIR || defaultProfileDir(serverName, profileId),
-  );
+  const targetUserDataDir = resolve(browserProfileDir(serverName, profileId));
   const targetProfileDir = join(targetUserDataDir, "Default");
   if (
     source.userDataDir === targetUserDataDir ||
@@ -3072,9 +3120,7 @@ async function connectToChromium(
   serverName = DEFAULT_SERVER_NAME,
   profileId = DEFAULT_PROFILE_ID,
 ) {
-  const profileDir =
-    process.env.EGO_LITE_PROFILE_DIR ||
-    defaultProfileDir(serverName, profileId);
+  const profileDir = browserProfileDir(serverName, profileId);
   let endpoint = await readDevToolsEndpoint(profileDir);
   let connection;
   if (endpoint) {
@@ -3230,6 +3276,13 @@ function parseArgs(argv) {
       });
     } else if (arg === "--doctor") {
       command = "doctor";
+    } else if (arg === "--set-browser-profile") {
+      const value = args[++index];
+      if (!value) fail("--set-browser-profile requires a directory");
+      externalTargets.push(value);
+      command = "set-browser-profile";
+    } else if (arg === "--clear-browser-profile") {
+      command = "clear-browser-profile";
     } else if (arg === "--launch") {
       command = "launch";
     } else if (arg === "--reload") {
@@ -3301,10 +3354,22 @@ export async function runHost(argv = process.argv.slice(2)) {
     process.stdout.write(HELP);
     return 0;
   }
+  if (command === "set-browser-profile") {
+    const configured = resolve(externalTargets[externalTargets.length - 1]);
+    mkdirSync(configured, { recursive: true });
+    writeConfig({ browserProfileDir: configured });
+    process.stdout.write(`Browser profile set to ${configured}\n`);
+    return 0;
+  }
+  if (command === "clear-browser-profile") {
+    writeConfig({ browserProfileDir: null });
+    process.stdout.write(
+      `Browser profile config cleared; using ${defaultProfileDir(serverName, profileId)}\n`,
+    );
+    return 0;
+  }
   if (command === "reload") {
-    const profileDir =
-      process.env.EGO_LITE_PROFILE_DIR ||
-      defaultProfileDir(serverName, profileId);
+    const profileDir = browserProfileDir(serverName, profileId);
     const endpoint = await readDevToolsEndpoint(profileDir);
     if (endpoint && (await canConnect(endpoint))) {
       process.stdout.write(

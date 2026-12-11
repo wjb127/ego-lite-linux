@@ -109,6 +109,8 @@ The checkout installer offers the same migration during an interactive first ins
 
 ## Runtime configuration
 
+`--set-browser-profile PATH` points every default-profile launch at an existing browser profile (for example an older ego install at `~/.ego-browser/profile`) instead of the per-install directory; `--clear-browser-profile` reverts it. The choice is stored in `<profile root>/config.json`, overridable with `EGO_LITE_CONFIG`, and the Electron package honours it too. Named `--profile` ids keep their own directories.
+
 `EGO_BROWSER_EXECUTABLE` selects Chromium/Chrome explicitly. `EGO_LITE_PROFILE_ROOT` changes the root used for named Linux profiles, while `EGO_LITE_PROFILE_DIR` and `EGO_LITE_STATE_PATH` override the resolved browser profile and task-space metadata paths. `EGO_LITE_HEADLESS=1` enables headless Chromium; `EGO_LITE_CHROMIUM_ARGS_JSON` accepts an extra JSON array of Chromium arguments.
 
 ### Bot detection
@@ -119,7 +121,7 @@ The host launches Chromium without `--enable-automation`, adds `--disable-blink-
 
 Task spaces are separate browser contexts, so cookies are copied into a space from the default window when the space is created and again on every switch. A login performed inside a space is copied back to the default window on handoff, on completion, and when the next space is created, so the session survives the disposable context and is inherited by later spaces.
 
-This only covers the profile the host is running. If the user is signed in to a *different* profile — another ego install or the desktop Chrome profile — import its cookies once (or migrate from it) before expecting the session to appear here.
+This only covers the profile the host is running. If the user is signed in to a different profile — another ego install or the desktop Chrome profile — point the host at that profile with `--set-browser-profile`, or import its cookies once / migrate from it, before expecting the session to appear here.
 
 The default profile is separate from an existing Chrome profile. To migrate portable browser data explicitly, close the source browser and run:
 
