@@ -180,7 +180,7 @@ if (!CLI_PROFILE_MIGRATION) {
   app.commandLine.appendSwitch("remote-allow-origins", "*");
 }
 app.commandLine.appendSwitch("password-store", "basic");
-app.commandLine.appendSwitch("enable-automation");
+app.commandLine.appendSwitch("disable-blink-features", "AutomationControlled");
 app.commandLine.appendSwitch("force-renderer-accessibility");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");

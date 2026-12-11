@@ -181,6 +181,398 @@ const ELECTRON_BLOCKED_TARGET_METHODS = new Map([
     "Target.disposeBrowserContext is unavailable through the Electron bridge; use closeTaskSpace()",
   ],
 ]);
+const STEALTH_SESSION_TIMEOUT_MS = 2_500;
+const STEALTH_VERSION = 1;
+
+// Runs before any page script in every new document (and once in the current
+// document) so bot detection sees an ordinary browser: no webdriver flag, a
+// complete plugin set, plain headless user agent, chrome.runtime, and normal
+// window metrics. Patches keep native-looking Function.prototype.toString.
+const STEALTH_SCRIPT = `(() => {
+  if ((window.__egoLiteStealth || 0) >= ${STEALTH_VERSION}) return;
+  try {
+    Object.defineProperty(window, "__egoLiteStealth", {
+      value: ${STEALTH_VERSION},
+      configurable: true,
+    });
+  } catch (error) {
+    window.__egoLiteStealth = ${STEALTH_VERSION};
+  }
+  const nativeToString = Function.prototype.toString;
+  const nativeSources = new WeakMap();
+  const markNative = (fn, name) => {
+    try {
+      nativeSources.set(fn, "function " + name + "() { [native code] }");
+    } catch (error) {}
+    return fn;
+  };
+  Function.prototype.toString = markNative(function toString() {
+    const source = nativeSources.get(this);
+    return typeof source === "string" ? source : nativeToString.call(this);
+  }, "toString");
+  const defineGetter = (target, property, getter) => {
+    try {
+      Object.defineProperty(target, property, {
+        configurable: true,
+        enumerable: true,
+        get: markNative(getter, "get " + property),
+      });
+    } catch (error) {}
+  };
+
+  const navigatorProto = Navigator.prototype;
+  defineGetter(navigatorProto, "webdriver", function () {
+    return false;
+  });
+
+  const userAgent = navigator.userAgent;
+  const headless = /Headless/i.test(userAgent);
+  if (headless) {
+    defineGetter(navigatorProto, "userAgent", function () {
+      return userAgent.replace("Headless", "");
+    });
+    const appVersion = navigator.appVersion;
+    if (/Headless/i.test(appVersion)) {
+      defineGetter(navigatorProto, "appVersion", function () {
+        return appVersion.replace("Headless", "");
+      });
+    }
+  }
+
+  if (navigator.plugins.length === 0) {
+    const makeArrayLike = (entries) => {
+      const list = entries.slice();
+      list.item = markNative(function item(index) {
+        return list[index] || null;
+      }, "item");
+      list.namedItem = markNative(function namedItem(name) {
+        for (const entry of list) {
+          if (entry.name === name || entry.type === name) return entry;
+        }
+        return null;
+      }, "namedItem");
+      return list;
+    };
+    const mimeTypes = makeArrayLike([
+      {
+        type: "application/pdf",
+        suffixes: "pdf",
+        description: "Portable Document Format",
+        enabledPlugin: null,
+      },
+      {
+        type: "text/pdf",
+        suffixes: "pdf",
+        description: "Portable Document Format",
+        enabledPlugin: null,
+      },
+    ]);
+    const pluginDefinitions = [
+      ["PDF Viewer", "internal-pdf-viewer"],
+      ["Chrome PDF Viewer", "internal-pdf-viewer"],
+      ["Chromium PDF Viewer", "internal-pdf-viewer"],
+      ["Microsoft Edge PDF Viewer", "internal-pdf-viewer"],
+      ["WebKit built-in PDF", "internal-pdf-viewer"],
+    ];
+    const plugins = makeArrayLike(
+      pluginDefinitions.map(([name, filename]) => {
+        const entry = {
+          name,
+          filename,
+          description: "Portable Document Format",
+          length: mimeTypes.length,
+        };
+        entry.item = mimeTypes.item;
+        entry.namedItem = mimeTypes.namedItem;
+        return entry;
+      }),
+    );
+    for (const mime of mimeTypes) mime.enabledPlugin = plugins[0];
+    defineGetter(navigatorProto, "plugins", function () {
+      return plugins;
+    });
+    defineGetter(navigatorProto, "mimeTypes", function () {
+      return mimeTypes;
+    });
+  }
+
+  if (headless) {
+    const originalPermission =
+      typeof Notification === "undefined" ? null : Notification.permission;
+    if (originalPermission === "denied") {
+      defineGetter(Notification, "permission", function () {
+        return "prompt";
+      });
+    }
+    if (navigator.permissions && navigator.permissions.query) {
+      const originalQuery = navigator.permissions.query.bind(
+        navigator.permissions,
+      );
+      navigator.permissions.query = markNative(function query(parameters) {
+        return originalQuery(parameters).then((status) => {
+          if (
+            status.state === "denied" &&
+            parameters &&
+            parameters.name === "notifications"
+          ) {
+            return new Proxy(status, {
+              get(target, property) {
+                return property === "state"
+                  ? "prompt"
+                  : Reflect.get(target, property, target);
+              },
+            });
+          }
+          return status;
+        });
+      }, "query");
+    }
+    if (window.outerWidth === 0) {
+      defineGetter(window, "outerWidth", function () {
+        try {
+          if (window.top && window.top !== window && window.top.outerWidth) {
+            return window.top.outerWidth;
+          }
+        } catch (error) {}
+        return window.innerWidth;
+      });
+    }
+    if (window.outerHeight === 0) {
+      defineGetter(window, "outerHeight", function () {
+        try {
+          if (window.top && window.top !== window && window.top.outerHeight) {
+            return window.top.outerHeight;
+          }
+        } catch (error) {}
+        return window.innerHeight + 85;
+      });
+    }
+  }
+
+  // Frames report their own size for the outer window metrics, so mirror the
+  // top-level window instead.
+  if (window.top && window.top !== window) {
+    defineGetter(window, "outerWidth", function () {
+      try {
+        if (window.top.outerWidth) return window.top.outerWidth;
+      } catch (error) {}
+      return window.innerWidth;
+    });
+    defineGetter(window, "outerHeight", function () {
+      try {
+        if (window.top.outerHeight) return window.top.outerHeight;
+      } catch (error) {}
+      return window.innerHeight + 85;
+    });
+  }
+
+  const patchWebGL = (prototype) => {
+    if (!prototype || !prototype.getParameter) return;
+    const originalGetParameter = prototype.getParameter;
+    prototype.getParameter = markNative(function getParameter(parameter) {
+      const result = originalGetParameter.call(this, parameter);
+      if (typeof result !== "string" || !/SwiftShader/i.test(result)) {
+        return result;
+      }
+      if (parameter === 37445) return "Google Inc. (Intel)";
+      if (parameter === 37446) {
+        return "ANGLE (Intel, Mesa Intel(R) UHD Graphics, OpenGL 4.6)";
+      }
+      return result;
+    }, "getParameter");
+  };
+  if (window.WebGLRenderingContext) {
+    patchWebGL(WebGLRenderingContext.prototype);
+  }
+  if (window.WebGL2RenderingContext) {
+    patchWebGL(WebGL2RenderingContext.prototype);
+  }
+
+  if (!window.chrome) {
+    try {
+      Object.defineProperty(window, "chrome", {
+        writable: true,
+        enumerable: true,
+        configurable: false,
+        value: {},
+      });
+    } catch (error) {}
+  }
+  if (headless && window.chrome) {
+    const defineChromeValue = (key, value) => {
+      if (window.chrome[key]) return;
+      try {
+        Object.defineProperty(window.chrome, key, {
+          value,
+          configurable: true,
+        });
+      } catch (error) {}
+    };
+    const started = Date.now() - Math.round(performance.now());
+    defineChromeValue(
+      "csi",
+      markNative(function csi() {
+        return {
+          startE: started,
+          onloadT: Date.now(),
+          pageT: performance.now(),
+          tran: 15,
+        };
+      }, "csi"),
+    );
+    defineChromeValue(
+      "loadTimes",
+      markNative(function loadTimes() {
+        return {
+          requestTime: started / 1000,
+          startLoadTime: started / 1000,
+          commitLoadTime: started / 1000,
+          finishDocumentLoadTime: Date.now() / 1000,
+          finishLoadTime: Date.now() / 1000,
+          firstPaintTime: 0,
+          firstPaintAfterLoadTime: 0,
+          navigationType: "Other",
+          wasFetchedViaSpdy: true,
+          wasNpnNegotiated: true,
+          npnNegotiatedProtocol: "h2",
+          wasAlternateProtocolAvailable: false,
+          connectionInfo: "h2",
+        };
+      }, "loadTimes"),
+    );
+    defineChromeValue("app", {
+      isInstalled: false,
+      InstallState: {
+        DISABLED: "disabled",
+        INSTALLED: "installed",
+        NOT_INSTALLED: "not_installed",
+      },
+      RunningState: {
+        CANNOT_RUN: "cannot_run",
+        READY_TO_RUN: "ready_to_run",
+        RUNNING: "running",
+      },
+      getDetails: markNative(function getDetails() {
+        return null;
+      }, "getDetails"),
+      getIsInstalled: markNative(function getIsInstalled() {
+        return false;
+      }, "getIsInstalled"),
+    });
+  }
+  if (window.chrome) {
+    const runtimeId = "egoejlgmbagloihfbbdbkfldnejkpmmb";
+    const noop = markNative(function noop() {}, "noop");
+    const makeEvent = () => ({
+      addListener: noop,
+      removeListener: noop,
+      hasListener: () => false,
+    });
+    const makePort = markNative(function connect(name) {
+      return {
+        name: typeof name === "string" ? name : "",
+        postMessage: noop,
+        disconnect: noop,
+        onMessage: makeEvent(),
+        onDisconnect: makeEvent(),
+      };
+    }, "connect");
+    const buildRuntime = () => {
+      const runtime = {
+        id: runtimeId,
+        connect: makePort,
+        sendMessage: markNative(function sendMessage(_message, _options, callback) {
+          const done = typeof _options === "function" ? _options : callback;
+          if (typeof done === "function") setTimeout(() => done(undefined), 0);
+        }, "sendMessage"),
+        getManifest: markNative(function getManifest() {
+          return { manifest_version: 3, version: "1.0" };
+        }, "getManifest"),
+        getURL: markNative(function getURL(path) {
+          return "chrome-extension://" + runtimeId + "/" + String(path || "");
+        }, "getURL"),
+        getPlatformInfo: markNative(function getPlatformInfo(callback) {
+          const info = { os: "linux", arch: "x86-64", nacl_arch: "x86-64" };
+          if (typeof callback === "function") setTimeout(() => callback(info), 0);
+          return Promise.resolve(info);
+        }, "getPlatformInfo"),
+        onMessage: makeEvent(),
+        onMessageExternal: makeEvent(),
+        onConnect: makeEvent(),
+        onConnectExternal: makeEvent(),
+        ContextType: { BACKGROUND: "BACKGROUND", POPUP: "POPUP", TAB: "TAB" },
+        PlatformOs: {
+          MAC: "mac",
+          WIN: "win",
+          ANDROID: "android",
+          CROS: "cros",
+          LINUX: "linux",
+          OPENBSD: "openbsd",
+          FUCHSIA: "fuchsia",
+        },
+        PlatformArch: {
+          ARM: "arm",
+          ARM64: "arm64",
+          X86_32: "x86-32",
+          X86_64: "x86-64",
+          MIPS: "mips",
+          MIPS64: "mips64",
+        },
+        PlatformNaclArch: {
+          ARM: "arm",
+          X86_32: "x86-32",
+          X86_64: "x86-64",
+          MIPS: "mips",
+          MIPS64: "mips64",
+        },
+        RequestUpdateCheckStatus: {
+          THROTTLED: "throttled",
+          NO_UPDATE: "no_update",
+          UPDATE_AVAILABLE: "update_available",
+        },
+        OnInstalledReason: {
+          INSTALL: "install",
+          UPDATE: "update",
+          CHROME_UPDATE: "chrome_update",
+          SHARED_MODULE_UPDATE: "shared_module_update",
+        },
+        OnRestartRequiredReason: {
+          APP_UPDATE: "app_update",
+          OS_UPDATE: "os_update",
+          PERIODIC: "periodic",
+        },
+      };
+      runtime.dynamicId = {
+        getExtensionId: markNative(function getExtensionId() {
+          return Promise.resolve(runtimeId);
+        }, "getExtensionId"),
+      };
+      return runtime;
+    };
+    const installRuntime = () => {
+      try {
+        if (!window.chrome) return;
+        const current = window.chrome.runtime;
+        if (current && typeof current === "object" && current.id === runtimeId) {
+          return;
+        }
+        Object.defineProperty(window.chrome, "runtime", {
+          value: buildRuntime(),
+          writable: true,
+          configurable: true,
+        });
+      } catch (error) {}
+    };
+    // Chrome installs its own chrome bindings while parsing, which can replace
+    // what was defined at document start, so re-assert briefly afterwards.
+    installRuntime();
+    queueMicrotask(installRuntime);
+    setTimeout(installRuntime, 0);
+    setTimeout(installRuntime, 40);
+    setTimeout(installRuntime, 200);
+    setTimeout(installRuntime, 700);
+  }
+})();`;
 
 const HELP = `ego-browser (Linux host)
 
@@ -467,7 +859,151 @@ class LinuxEgoHost {
     this.state = { version: 1, nextId: 1, spaces: [] };
     this.contextIds = new Set();
     this.defaultContextId = null;
-    this.connection.onEvent = (message) => this.onCDPMessage?.(message);
+    this.stealthSessions = new Set();
+    this.stealthPending = new Map();
+    this.stealthAttempted = new Set();
+    this.autoAttachEnabled = false;
+    this.connection.onEvent = (message) => {
+      if (message.includes("attachedToTarget")) {
+        try {
+          const event = JSON.parse(message);
+          if (event.method === "Target.attachedToTarget") {
+            void this.handleStealthAttach(event.params);
+          }
+        } catch {
+          // Ignore events that are not valid JSON.
+        }
+      } else if (
+        this.stealthAttempted.size > 0 &&
+        message.includes("detachedFromTarget")
+      ) {
+        try {
+          const event = JSON.parse(message);
+          if (event.method === "Target.detachedFromTarget") {
+            this.forgetStealthSession(event.params?.sessionId);
+          }
+        } catch {
+          // Ignore events that are not valid JSON.
+        }
+      }
+      this.onCDPMessage?.(message);
+    };
+  }
+
+  async enableAutoAttach() {
+    try {
+      await this.connection.request("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+      });
+      this.autoAttachEnabled = true;
+    } catch {
+      this.autoAttachEnabled = false;
+    }
+  }
+
+  // Patch tabs that were already open before this host started, so a window
+  // restored from a previous run is covered without waiting for the next
+  // agent message.
+  async patchOpenPages() {
+    let targets = [];
+    try {
+      targets = (await this.connection.request("Target.getTargets")).targetList || [];
+    } catch {
+      return;
+    }
+    await Promise.allSettled(
+      targets
+        .filter(
+          (target) =>
+            target.type === "page" &&
+            !isElectronShellTarget(target) &&
+            /^(https?|about|file):/.test(target.url || ""),
+        )
+        .map(async (target) => {
+          try {
+            const result = await this.connection.request(
+              "Target.attachToTarget",
+              { targetId: target.targetId, flatten: true },
+            );
+            await this.ensureStealth(result.sessionId);
+          } catch {
+            // Best effort; the next agent message retries.
+          }
+        }),
+    );
+  }
+
+  // New targets (including out-of-process iframes) arrive paused. Patch them
+  // before their first document runs, then let them continue.
+  async handleStealthAttach(params = {}) {
+    const sessionId = params.sessionId;
+    if (!sessionId) return;
+    const type = params.targetInfo?.type || "";
+    try {
+      if (type === "page" || type === "iframe") {
+        await this.ensureStealth(sessionId, { resume: false });
+      }
+    } finally {
+      await this.connection
+        .request("Runtime.runIfWaitingForDebugger", {}, sessionId)
+        .catch(() => {});
+      if (type === "page" || type === "iframe") {
+        await this.connection
+          .request(
+            "Runtime.evaluate",
+            { expression: STEALTH_SCRIPT, returnByValue: false },
+            sessionId,
+          )
+          .catch(() => {});
+      }
+    }
+  }
+
+  forgetStealthSession(sessionId) {
+    if (!sessionId) return;
+    this.stealthSessions.delete(sessionId);
+    this.stealthPending.delete(sessionId);
+    this.stealthAttempted.delete(sessionId);
+  }
+
+  // Apply the bot-detection patches to a CDP session once: install the
+  // document-start script and patch the document that is already loaded.
+  async ensureStealth(sessionId, { resume = true } = {}) {
+    if (!sessionId || this.stealthAttempted.has(sessionId)) return;
+    const pending = this.stealthPending.get(sessionId);
+    if (pending) {
+      await pending;
+      return;
+    }
+    this.stealthAttempted.add(sessionId);
+    const operation = (async () => {
+      const withTimeout = (method, params) =>
+        Promise.race([
+          this.connection.request(method, params, sessionId),
+          new Promise((resolvePromise) =>
+            setTimeout(resolvePromise, STEALTH_SESSION_TIMEOUT_MS),
+          ),
+        ]).catch(() => {});
+      await withTimeout("Page.addScriptToEvaluateOnNewDocument", {
+        source: STEALTH_SCRIPT,
+        runImmediately: true,
+      });
+      if (resume) {
+        await withTimeout("Runtime.evaluate", {
+          expression: STEALTH_SCRIPT,
+          returnByValue: false,
+        });
+      }
+      this.stealthSessions.add(sessionId);
+    })();
+    this.stealthPending.set(sessionId, operation);
+    try {
+      await operation;
+    } finally {
+      this.stealthPending.delete(sessionId);
+    }
   }
 
   async init() {
@@ -475,6 +1011,8 @@ class LinuxEgoHost {
     const contexts = await this.connection.request("Target.getBrowserContexts");
     this.contextIds = new Set(contexts.browserContextIds || []);
     this.defaultContextId = contexts.defaultBrowserContextId || null;
+    await this.enableAutoAttach();
+    await this.patchOpenPages();
     if (this.taskSpaceMode === "tabs") {
       for (const space of this.state.spaces) {
         space.mode = "tab";
@@ -1016,6 +1554,20 @@ class LinuxEgoHost {
       );
       return;
     }
+    // Give session-attached messages one extra hop so the stealth patches are
+    // installed before a navigation or evaluation reaches the page. This also
+    // runs while the task space is under user control, where the message is
+    // rejected below but the user's own browsing still gets patched.
+    if (message.sessionId && !this.stealthAttempted.has(message.sessionId)) {
+      void this.ensureStealth(message.sessionId).finally(() =>
+        this.forwardCDPMessage(message),
+      );
+      return;
+    }
+    this.forwardCDPMessage(message);
+  }
+
+  forwardCDPMessage(message) {
     if (this.isUserControlledMethod(message.method)) {
       queueMicrotask(() =>
         this.onSendCDPMessageError?.(
@@ -1088,7 +1640,7 @@ class LinuxEgoHost {
         .catch((error) => this.emitCdpResponse(message, null, error));
       return;
     }
-    let outgoingPayload = String(payload);
+    let outgoingPayload = JSON.stringify(message);
     if (
       CONTEXT_SCOPED_BROWSER_METHODS.has(message.method) ||
       message.method === "Browser.setDownloadBehavior"
@@ -2421,7 +2973,7 @@ async function launchChromium(profileDir) {
     "--password-store=basic",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
-    "--enable-automation",
+    "--disable-blink-features=AutomationControlled",
     "--window-size=1440,900",
   ];
   if (headless)

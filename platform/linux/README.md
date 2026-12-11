@@ -111,6 +111,10 @@ The checkout installer offers the same migration during an interactive first ins
 
 `EGO_BROWSER_EXECUTABLE` selects Chromium/Chrome explicitly. `EGO_LITE_PROFILE_ROOT` changes the root used for named Linux profiles, while `EGO_LITE_PROFILE_DIR` and `EGO_LITE_STATE_PATH` override the resolved browser profile and task-space metadata paths. `EGO_LITE_HEADLESS=1` enables headless Chromium; `EGO_LITE_CHROMIUM_ARGS_JSON` accepts an extra JSON array of Chromium arguments.
 
+### Bot detection
+
+The host launches Chromium without `--enable-automation`, adds `--disable-blink-features=AutomationControlled`, and installs a document-start patch on every CDP session it forwards. Pages therefore see `navigator.webdriver === false`, a full PDF plugin set, a plain user agent in headless mode, `chrome.runtime`, normal window metrics, and non-SwiftShader WebGL strings. This is what lets reCAPTCHA and similar checks treat the window like a regular desktop browser; it does not solve an interactive captcha for you.
+
 The default profile is separate from an existing Chrome profile. To migrate portable browser data explicitly, close the source browser and run:
 
 ```bash
