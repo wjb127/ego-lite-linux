@@ -1210,27 +1210,66 @@ class LinuxEgoHost {
     await this.activateTarget(created.targetId);
   }
 
-  async copyDefaultCookies(targetId) {
-    const targets = await this.allTargets();
-    const defaultTarget = targets.find(
-      (target) =>
-        target.type === "page" &&
-        target.browserContextId === this.defaultContextId,
-    );
-    if (!defaultTarget) return;
-    const sourceSessionId = await this.attachTarget(defaultTarget.targetId);
+  // Network.getAllCookies is scoped to the browser context of the session it
+  // runs in, so cookie sync always names an explicit source target.
+  async copyCookies(sourceTargetId, targetTargetId) {
+    if (!sourceTargetId || !targetTargetId || sourceTargetId === targetTargetId) {
+      return;
+    }
+    const sourceSessionId = await this.attachTarget(sourceTargetId);
     const cookies = await this.connection.request(
       "Network.getAllCookies",
       {},
       sourceSessionId,
     );
     if (!Array.isArray(cookies.cookies) || cookies.cookies.length === 0) return;
-    const sessionId = await this.attachTarget(targetId);
+    const sessionId = await this.attachTarget(targetTargetId);
     await this.connection.request(
       "Network.setCookies",
       { cookies: cookies.cookies },
       sessionId,
     );
+  }
+
+  defaultPageTarget(targets = null) {
+    return Promise.resolve(targets || this.allTargets()).then((list) =>
+      list.find(
+        (target) =>
+          target.type === "page" &&
+          target.browserContextId === this.defaultContextId,
+      ),
+    );
+  }
+
+  // Copy the user's logins from their default window into a task space.
+  async copyDefaultCookies(targetId) {
+    const defaultTarget = await this.defaultPageTarget();
+    if (!defaultTarget) return;
+    await this.copyCookies(defaultTarget.targetId, targetId);
+  }
+
+  // Push cookies acquired inside a task space (for example a manual login)
+  // back into the user's default window so the session survives the space.
+  async copyCookiesToDefault(sourceTargetId) {
+    if (!this.defaultContextId) return;
+    const targets = await this.allTargets();
+    const defaultTarget = await this.defaultPageTarget(targets);
+    if (!defaultTarget) return;
+    const source =
+      (sourceTargetId &&
+        targets.find(
+          (target) =>
+            target.type === "page" &&
+            target.targetId === sourceTargetId &&
+            target.targetId !== defaultTarget.targetId,
+        )) ||
+      targets.find(
+        (target) =>
+          target.type === "page" &&
+          target.browserContextId !== this.defaultContextId,
+      );
+    if (!source) return;
+    await this.copyCookies(source.targetId, defaultTarget.targetId);
   }
 
   async listTaskSpaces() {
@@ -1275,6 +1314,11 @@ class LinuxEgoHost {
     };
     this.state.spaces.push(space);
     await this.saveState();
+    // Carry logins acquired in the space being left into the shared window so
+    // the next space inherits them through the normal default-context copy.
+    if (this.currentSpace() && this.selectedTargetId) {
+      await this.copyCookiesToDefault(this.selectedTargetId).catch(() => {});
+    }
     this.selectedSpaceId = space.id;
     await this.ensureSpaceContext(space);
     return { ...space };
@@ -1295,6 +1339,10 @@ class LinuxEgoHost {
       !tabs.some((tab) => tab.targetId === this.selectedTargetId)
     ) {
       this.selectedTargetId = tabs[0]?.targetId || null;
+    }
+    if (this.selectedTargetId) {
+      // Pick up logins the user established after this space was created.
+      await this.copyDefaultCookies(this.selectedTargetId).catch(() => {});
     }
     return { ...space };
   }
@@ -1336,6 +1384,7 @@ class LinuxEgoHost {
     }
     space.ownership = "user";
     await this.saveState();
+    await this.copyCookiesToDefault(this.selectedTargetId).catch(() => {});
     return { ...space };
   }
 
@@ -1345,6 +1394,7 @@ class LinuxEgoHost {
       return { done: false, skipped: "user-owned" };
     space.ownership = "user";
     await this.saveState();
+    await this.copyCookiesToDefault(this.selectedTargetId).catch(() => {});
     return { done: true };
   }
 

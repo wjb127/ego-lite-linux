@@ -115,6 +115,12 @@ The checkout installer offers the same migration during an interactive first ins
 
 The host launches Chromium without `--enable-automation`, adds `--disable-blink-features=AutomationControlled`, and installs a document-start patch on every CDP session it forwards. Pages therefore see `navigator.webdriver === false`, a full PDF plugin set, a plain user agent in headless mode, `chrome.runtime`, normal window metrics, and non-SwiftShader WebGL strings. This is what lets reCAPTCHA and similar checks treat the window like a regular desktop browser; it does not solve an interactive captcha for you.
 
+### Login sessions
+
+Task spaces are separate browser contexts, so cookies are copied into a space from the default window when the space is created and again on every switch. A login performed inside a space is copied back to the default window on handoff, on completion, and when the next space is created, so the session survives the disposable context and is inherited by later spaces.
+
+This only covers the profile the host is running. If the user is signed in to a *different* profile — another ego install or the desktop Chrome profile — import its cookies once (or migrate from it) before expecting the session to appear here.
+
 The default profile is separate from an existing Chrome profile. To migrate portable browser data explicitly, close the source browser and run:
 
 ```bash
