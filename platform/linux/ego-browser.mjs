@@ -3080,6 +3080,7 @@ async function launchChromium(profileDir) {
     "--window-size=1440,900",
   ];
   if (passwordStore) args.push(`--password-store=${passwordStore}`);
+  if (!headless) args.push("--class=ego-lite");
   if (headless)
     args.push("--headless=new", "--disable-gpu", "--disable-dev-shm-usage");
   if (process.getuid?.() === 0) args.push("--no-sandbox");
@@ -3440,6 +3441,29 @@ export async function runHost(argv = process.argv.slice(2)) {
   }
   if (command === "launch") {
     const external = await openExternalTargets(host, externalTargets);
+    // An already running browser would otherwise stay behind other windows
+    // when the desktop launcher is clicked again.
+    if (external.opened === 0) {
+      const { tabs } = await host.listTabs();
+      const target = tabs.find((tab) => tab.active) || tabs[0];
+      if (target) {
+        await host.connection
+          .request("Browser.getWindowForTarget", { targetId: target.targetId })
+          .then(({ windowId }) =>
+            host.connection.request("Browser.setWindowBounds", {
+              windowId,
+              bounds: { windowState: "normal" },
+            }),
+          )
+          .catch(() => {});
+        await host
+          .attachTarget(target.targetId)
+          .then((sessionId) =>
+            host.connection.request("Page.bringToFront", {}, sessionId),
+          )
+          .catch(() => {});
+      }
+    }
     process.stdout.write(
       `ego lite Linux is running Chromium from ${host.profileDir}\n`,
     );
