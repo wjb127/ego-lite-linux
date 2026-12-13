@@ -111,11 +111,11 @@ The checkout installer offers the same migration during an interactive first ins
 
 `--set-browser-profile PATH` points every default-profile launch at an existing browser profile (for example an older ego install at `~/.ego-browser/profile`) instead of the per-install directory; `--clear-browser-profile` reverts it. The choice is stored in `<profile root>/config.json`, overridable with `EGO_LITE_CONFIG`, and the Electron package honours it too. Named `--profile` ids keep their own directories.
 
-`EGO_BROWSER_EXECUTABLE` selects Chromium/Chrome explicitly. `EGO_LITE_PROFILE_ROOT` changes the root used for named Linux profiles, while `EGO_LITE_PROFILE_DIR` and `EGO_LITE_STATE_PATH` override the resolved browser profile and task-space metadata paths. `EGO_LITE_HEADLESS=1` enables headless Chromium; `EGO_LITE_CHROMIUM_ARGS_JSON` accepts an extra JSON array of Chromium arguments.
+`EGO_BROWSER_EXECUTABLE` selects Chromium/Chrome explicitly. `EGO_LITE_PROFILE_ROOT` changes the root used for named Linux profiles, while `EGO_LITE_PROFILE_DIR` and `EGO_LITE_STATE_PATH` override the resolved browser profile and task-space metadata paths. `EGO_LITE_STEALTH=0` disables the bot-detection script and `EGO_LITE_TRACE_CDP=1` logs every forwarded CDP call to stderr; `EGO_LITE_HEADLESS=1` enables headless Chromium; `EGO_LITE_CHROMIUM_ARGS_JSON` accepts an extra JSON array of Chromium arguments.
 
 ### Bot detection
 
-The host launches Chromium without `--enable-automation`, adds `--disable-blink-features=AutomationControlled`, and installs a document-start patch on every CDP session it forwards. Pages therefore see `navigator.webdriver === false`, a full PDF plugin set, a plain user agent in headless mode, `chrome.runtime`, normal window metrics, and non-SwiftShader WebGL strings. This is what lets reCAPTCHA and similar checks treat the window like a regular desktop browser; it does not solve an interactive captcha for you.
+The host launches Chromium without `--enable-automation` and with `--disable-blink-features=AutomationControlled`, so `navigator.webdriver` is `false` from Blink itself and keeps its native getter. A document-start patch on every CDP session adds a full PDF plugin set, `chrome.runtime`, normal window metrics, and non-SwiftShader WebGL strings, and a plain user agent in headless mode. `Function.prototype.toString` and the `webdriver` getter are deliberately left native because Google sign-in rejects documents where either was replaced mid-load. This lets reCAPTCHA and similar checks treat the window like a regular desktop browser; it does not solve an interactive captcha for you.
 
 ### Login sessions
 

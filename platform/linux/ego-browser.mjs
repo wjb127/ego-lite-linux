@@ -228,13 +228,17 @@ const ELECTRON_BLOCKED_TARGET_METHODS = new Map([
     "Target.disposeBrowserContext is unavailable through the Electron bridge; use closeTaskSpace()",
   ],
 ]);
+const STEALTH_ENABLED = process.env.EGO_LITE_STEALTH !== "0";
+const AUTOATTACH_ENABLED = process.env.EGO_LITE_AUTOATTACH !== "0";
 const STEALTH_SESSION_TIMEOUT_MS = 2_500;
-const STEALTH_VERSION = 1;
+const STEALTH_VERSION = 3;
 
 // Runs before any page script in every new document (and once in the current
 // document) so bot detection sees an ordinary browser: no webdriver flag, a
 // complete plugin set, plain headless user agent, chrome.runtime, and normal
-// window metrics. Patches keep native-looking Function.prototype.toString.
+// window metrics. navigator.webdriver keeps its native getter (the launch
+// flag already makes it false) and Function.prototype.toString is left alone:
+// Google's sign-in rejects documents where either was replaced mid-load.
 const STEALTH_SCRIPT = `(() => {
   if ((window.__egoLiteStealth || 0) >= ${STEALTH_VERSION}) return;
   try {
@@ -245,33 +249,17 @@ const STEALTH_SCRIPT = `(() => {
   } catch (error) {
     window.__egoLiteStealth = ${STEALTH_VERSION};
   }
-  const nativeToString = Function.prototype.toString;
-  const nativeSources = new WeakMap();
-  const markNative = (fn, name) => {
-    try {
-      nativeSources.set(fn, "function " + name + "() { [native code] }");
-    } catch (error) {}
-    return fn;
-  };
-  Function.prototype.toString = markNative(function toString() {
-    const source = nativeSources.get(this);
-    return typeof source === "string" ? source : nativeToString.call(this);
-  }, "toString");
   const defineGetter = (target, property, getter) => {
     try {
       Object.defineProperty(target, property, {
         configurable: true,
         enumerable: true,
-        get: markNative(getter, "get " + property),
+        get: getter,
       });
     } catch (error) {}
   };
 
   const navigatorProto = Navigator.prototype;
-  defineGetter(navigatorProto, "webdriver", function () {
-    return false;
-  });
-
   const userAgent = navigator.userAgent;
   const headless = /Headless/i.test(userAgent);
   if (headless) {
@@ -289,15 +277,15 @@ const STEALTH_SCRIPT = `(() => {
   if (navigator.plugins.length === 0) {
     const makeArrayLike = (entries) => {
       const list = entries.slice();
-      list.item = markNative(function item(index) {
+      list.item = function item(index) {
         return list[index] || null;
-      }, "item");
-      list.namedItem = markNative(function namedItem(name) {
+      };
+      list.namedItem = function namedItem(name) {
         for (const entry of list) {
           if (entry.name === name || entry.type === name) return entry;
         }
         return null;
-      }, "namedItem");
+      };
       return list;
     };
     const mimeTypes = makeArrayLike([
@@ -355,7 +343,7 @@ const STEALTH_SCRIPT = `(() => {
       const originalQuery = navigator.permissions.query.bind(
         navigator.permissions,
       );
-      navigator.permissions.query = markNative(function query(parameters) {
+      navigator.permissions.query = function query(parameters) {
         return originalQuery(parameters).then((status) => {
           if (
             status.state === "denied" &&
@@ -372,7 +360,7 @@ const STEALTH_SCRIPT = `(() => {
           }
           return status;
         });
-      }, "query");
+      };
     }
     if (window.outerWidth === 0) {
       defineGetter(window, "outerWidth", function () {
@@ -416,7 +404,7 @@ const STEALTH_SCRIPT = `(() => {
   const patchWebGL = (prototype) => {
     if (!prototype || !prototype.getParameter) return;
     const originalGetParameter = prototype.getParameter;
-    prototype.getParameter = markNative(function getParameter(parameter) {
+    prototype.getParameter = function getParameter(parameter) {
       const result = originalGetParameter.call(this, parameter);
       if (typeof result !== "string" || !/SwiftShader/i.test(result)) {
         return result;
@@ -426,7 +414,7 @@ const STEALTH_SCRIPT = `(() => {
         return "ANGLE (Intel, Mesa Intel(R) UHD Graphics, OpenGL 4.6)";
       }
       return result;
-    }, "getParameter");
+    };
   };
   if (window.WebGLRenderingContext) {
     patchWebGL(WebGLRenderingContext.prototype);
@@ -458,18 +446,18 @@ const STEALTH_SCRIPT = `(() => {
     const started = Date.now() - Math.round(performance.now());
     defineChromeValue(
       "csi",
-      markNative(function csi() {
+      function csi() {
         return {
           startE: started,
           onloadT: Date.now(),
           pageT: performance.now(),
           tran: 15,
         };
-      }, "csi"),
+      },
     );
     defineChromeValue(
       "loadTimes",
-      markNative(function loadTimes() {
+      function loadTimes() {
         return {
           requestTime: started / 1000,
           startLoadTime: started / 1000,
@@ -485,7 +473,7 @@ const STEALTH_SCRIPT = `(() => {
           wasAlternateProtocolAvailable: false,
           connectionInfo: "h2",
         };
-      }, "loadTimes"),
+      },
     );
     defineChromeValue("app", {
       isInstalled: false,
@@ -499,23 +487,23 @@ const STEALTH_SCRIPT = `(() => {
         READY_TO_RUN: "ready_to_run",
         RUNNING: "running",
       },
-      getDetails: markNative(function getDetails() {
+      getDetails: function getDetails() {
         return null;
-      }, "getDetails"),
-      getIsInstalled: markNative(function getIsInstalled() {
+      },
+      getIsInstalled: function getIsInstalled() {
         return false;
-      }, "getIsInstalled"),
+      },
     });
   }
   if (window.chrome) {
     const runtimeId = "egoejlgmbagloihfbbdbkfldnejkpmmb";
-    const noop = markNative(function noop() {}, "noop");
+    const noop = function noop() {};
     const makeEvent = () => ({
       addListener: noop,
       removeListener: noop,
       hasListener: () => false,
     });
-    const makePort = markNative(function connect(name) {
+    const makePort = function connect(name) {
       return {
         name: typeof name === "string" ? name : "",
         postMessage: noop,
@@ -523,26 +511,26 @@ const STEALTH_SCRIPT = `(() => {
         onMessage: makeEvent(),
         onDisconnect: makeEvent(),
       };
-    }, "connect");
+    };
     const buildRuntime = () => {
       const runtime = {
         id: runtimeId,
         connect: makePort,
-        sendMessage: markNative(function sendMessage(_message, _options, callback) {
+        sendMessage: function sendMessage(_message, _options, callback) {
           const done = typeof _options === "function" ? _options : callback;
           if (typeof done === "function") setTimeout(() => done(undefined), 0);
-        }, "sendMessage"),
-        getManifest: markNative(function getManifest() {
+        },
+        getManifest: function getManifest() {
           return { manifest_version: 3, version: "1.0" };
-        }, "getManifest"),
-        getURL: markNative(function getURL(path) {
+        },
+        getURL: function getURL(path) {
           return "chrome-extension://" + runtimeId + "/" + String(path || "");
-        }, "getURL"),
-        getPlatformInfo: markNative(function getPlatformInfo(callback) {
+        },
+        getPlatformInfo: function getPlatformInfo(callback) {
           const info = { os: "linux", arch: "x86-64", nacl_arch: "x86-64" };
           if (typeof callback === "function") setTimeout(() => callback(info), 0);
           return Promise.resolve(info);
-        }, "getPlatformInfo"),
+        },
         onMessage: makeEvent(),
         onMessageExternal: makeEvent(),
         onConnect: makeEvent(),
@@ -590,9 +578,9 @@ const STEALTH_SCRIPT = `(() => {
         },
       };
       runtime.dynamicId = {
-        getExtensionId: markNative(function getExtensionId() {
+        getExtensionId: function getExtensionId() {
           return Promise.resolve(runtimeId);
-        }, "getExtensionId"),
+        },
       };
       return runtime;
     };
@@ -654,6 +642,8 @@ Environment:
   EGO_LITE_PROFILE_DIR         Persistent browser profile directory
   EGO_LITE_CONFIG              Config file (default: <profile root>/config.json)
   EGO_LITE_HEADLESS=1          Run Chromium headlessly (useful in CI)
+  EGO_LITE_PASSWORD_STORE      force a Chrome password store (e.g. basic)
+  EGO_LITE_STEALTH=0           disable the bot-detection patch script
   EGO_BROWSER_AGENT_WORKSPACE  Skill workspace used by the SDK
 
 Opening URLs and files:
@@ -941,6 +931,10 @@ class LinuxEgoHost {
   }
 
   async enableAutoAttach() {
+    if (!AUTOATTACH_ENABLED) {
+      this.autoAttachEnabled = false;
+      return;
+    }
     try {
       await this.connection.request("Target.setAutoAttach", {
         autoAttach: true,
@@ -1021,7 +1015,9 @@ class LinuxEgoHost {
   // Apply the bot-detection patches to a CDP session once: install the
   // document-start script and patch the document that is already loaded.
   async ensureStealth(sessionId, { resume = true } = {}) {
-    if (!sessionId || this.stealthAttempted.has(sessionId)) return;
+    if (!STEALTH_ENABLED || !sessionId || this.stealthAttempted.has(sessionId)) {
+      return;
+    }
     const pending = this.stealthPending.get(sessionId);
     if (pending) {
       await pending;
@@ -1668,6 +1664,11 @@ class LinuxEgoHost {
   }
 
   forwardCDPMessage(message) {
+    if (process.env.EGO_LITE_TRACE_CDP === "1") {
+      process.stderr.write(
+        `[cdp] ${message.sessionId ? "s:" + message.sessionId.slice(0, 6) : "browser"} ${message.method} ${message.params?.url || ""}\n`,
+      );
+    }
     if (this.isUserControlledMethod(message.method)) {
       queueMicrotask(() =>
         this.onSendCDPMessageError?.(
@@ -3061,6 +3062,11 @@ async function launchChromium(profileDir) {
     process.env.EGO_LITE_HEADLESS === "1" ||
     process.env.EGO_LITE_HEADLESS === "true" ||
     (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY);
+  // A shared profile may hold OS-keyring encrypted cookies (v11). Forcing the
+  // basic store would make them undecryptable, so only force basic when
+  // headless and let Chrome use the desktop keyring otherwise.
+  const passwordStore =
+    process.env.EGO_LITE_PASSWORD_STORE || (headless ? "basic" : null);
   const args = [
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
@@ -3068,12 +3074,12 @@ async function launchChromium(profileDir) {
     `--user-data-dir=${profileDir}`,
     "--no-first-run",
     "--no-default-browser-check",
-    "--password-store=basic",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
     "--disable-blink-features=AutomationControlled",
     "--window-size=1440,900",
   ];
+  if (passwordStore) args.push(`--password-store=${passwordStore}`);
   if (headless)
     args.push("--headless=new", "--disable-gpu", "--disable-dev-shm-usage");
   if (process.getuid?.() === 0) args.push("--no-sandbox");
