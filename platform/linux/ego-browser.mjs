@@ -3102,6 +3102,17 @@ async function launchChromium(profileDir) {
     }
     args.push(...parsed);
   }
+  // linux-port fix: 스페이스 스위처 확장자 기본 로드 (EGO_LITE_EXTENSION_DIR="" 로 끌 수 있음)
+  {
+    const extDir =
+      process.env.EGO_LITE_EXTENSION_DIR !== undefined
+        ? process.env.EGO_LITE_EXTENSION_DIR
+        : join(homedir(), ".ego-browser", "switcher-extension");
+    if (extDir && existsSync(extDir)) {
+      args.push("--disable-features=DisableLoadExtensionCommandLineSwitch");
+      args.push(`--load-extension=${extDir}`);
+    }
+  }
   const logPath = join(dirname(profileDir), "chromium.log");
   const logHandle = await import("node:fs/promises").then(({ open }) =>
     open(logPath, "a"),

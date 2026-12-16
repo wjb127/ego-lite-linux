@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""ego-bridge — ego(lite) 스페이스 스위처용 로컬 브릿지 (127.0.0.1:7799).
+
+- GET  /spaces            : 스페이스 목록 (+각 스페이스 탭 목록, CDP Target.getTargets 매칭)
+- GET  /thumb/<targetId>  : 해당 탭 스크린샷 PNG (CDP Page.captureScreenshot, 축소)
+- POST /activate          : {"targetId": ...} 탭/창 앞으로
+- POST /create            : {"name": ...} 새 스페이스 생성 (CDP + state 파일 갱신)
+- GET  /health
+"""
+import base64
+import fcntl
+import json
+import os
+import socket
+import struct
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOST, PORT = "127.0.0.1", 7799
+PROFILE = Path.home() / ".ego-browser/profile"
+STATE = Path.home() / ".local/state/ego-lite/task-spaces.json"
+THUMB_W = 640
+
+_state_lock = threading.Lock()
+
+# ───────────────────────── CDP 최소 클라이언트 (pure-python WS) ─────────────────────────
+
+def cdp_endpoint():
+    port = (PROFILE / "DevToolsActivePort").read_text().split()[0]
+    bid = (PROFILE / "DevToolsActivePort").read_text().split("\n")[1].strip().strip("/").split("/")[-1]
+    return f"127.0.0.1:{port}/devtools/browser/{bid}"
+
+class CDP:
+    """브라우저 엔드포인트에 붙는 초소형 웹소켓 CDP 클라이언트."""
+
+    def __init__(self):
+        hostport, path = cdp_endpoint().split("/", 1)
+        host, port = hostport.split(":")
+        self.sock = socket.create_connection((host, int(port)), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            resp += self.sock.recv(4096)
+        if b"101" not in resp.split(b"\r\n")[0]:
+            raise RuntimeError("WS 업그레이드 실패: " + resp[:120].decode(errors="replace"))
+        self.buf = b""
+        self.mid = 0
+        self.pending = {}
+        self.cv = threading.Condition()
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _recv_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("WS closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _reader(self):
+        try:
+            while True:
+                b1, b2 = self._recv_exact(2)
+                fin, opcode = b1 & 0x80, b1 & 0x0F
+                masked, ln = b2 & 0x80, b2 & 0x7F
+                if ln == 126:
+                    ln = struct.unpack(">H", self._recv_exact(2))[0]
+                elif ln == 127:
+                    ln = struct.unpack(">Q", self._recv_exact(8))[0]
+                mask = self._recv_exact(4) if masked else None
+                payload = self._recv_exact(ln)
+                if mask:
+                    payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+                if opcode == 8:  # close
+                    break
+                if opcode == 9:  # ping → pong
+                    self._send_frame(10, payload)
+                    continue
+                if opcode in (1, 2) or opcode == 0:
+                    with self.cv:
+                        key = None
+                        msg = json.loads(payload.decode())
+                        if "id" in msg:
+                            key = msg["id"]
+                        if key is not None:
+                            self.pending[key] = msg
+                        self.cv.notify_all()
+        except Exception:
+            pass
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        header = bytes([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        masked = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+        self.sock.sendall(header + mask + masked)
+
+    def call(self, method, params=None, session=None, timeout=15):
+        self.mid += 1
+        mid = self.mid
+        msg = {"id": mid, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        self._send_frame(1, json.dumps(msg).encode())
+        deadline = threading.Event()
+        for _ in range(int(timeout * 50)):
+            with self.cv:
+                if mid in self.pending:
+                    res = self.pending.pop(mid)
+                    if "error" in res:
+                        raise RuntimeError(f"{method}: {res['error']}")
+                    return res.get("result", {})
+            deadline.wait(0.02)
+        raise TimeoutError(method)
+
+# ───────────────────────── 스페이스/탭 유틸 ─────────────────────────
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return {"version": 1, "nextId": 1, "spaces": []}
+
+def save_state(state):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    os.replace(tmp, STATE)
+
+def tabs_by_context(cdp):
+    infos = cdp.call("Target.getTargets").get("targetInfos", [])
+    out = {}
+    for t in infos:
+        if t.get("type") != "page":
+            continue
+        cid = t.get("browserContextId")
+        out.setdefault(cid, []).append(t)
+    return out
+
+def enrich_spaces():
+    state = load_state()
+    ctx_tabs = {}
+    try:
+        cdp = CDP()
+        ctx_tabs = tabs_by_context(cdp)
+    except Exception:
+        pass
+    spaces = []
+    for s in state.get("spaces", []):
+        cid = s.get("contextId", "")
+        tabs = ctx_tabs.get(cid, [])
+        spaces.append({
+            "id": s.get("id"),
+            "name": s.get("name"),
+            "contextId": cid,
+            "createdBy": s.get("createdBy", "agent"),
+            "createdAt": s.get("createdAt"),
+            "tabs": [{"targetId": t["targetId"], "title": t.get("title", ""),
+                      "url": t.get("url", "")} for t in tabs],
+        })
+    # 탭 있는 스페이스 우선, 그다음 최신순
+    spaces.sort(key=lambda s: (-len(s["tabs"]), s.get("createdAt") or ""))
+    return {"spaces": spaces, "browserRunning": bool(ctx_tabs) or os.path.exists(PROFILE / "DevToolsActivePort")}
+
+# ───────────────────────── HTTP 핸들러 ─────────────────────────
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _png(self, data):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._json({"ok": True})
+        if self.path == "/spaces":
+            return self._json(enrich_spaces())
+        if self.path.startswith("/thumb/"):
+            target_id = self.path.split("/thumb/")[1].split("?")[0]
+            try:
+                cdp = CDP()
+                att = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+                sid = att["sessionId"]
+                cdp.call("Page.enable", session=sid)
+                shot = cdp.call("Page.captureScreenshot",
+                                {"format": "png", "captureBeyondViewport": False}, session=sid)
+                raw = base64.b64decode(shot["data"])
+                try:
+                    from PIL import Image
+                    import io
+                    im = Image.open(io.BytesIO(raw))
+                    if im.width > THUMB_W:
+                        im = im.resize((THUMB_W, int(im.height * THUMB_W / im.width)))
+                    buf = io.BytesIO()
+                    im.convert("RGB").save(buf, "PNG")
+                    raw = buf.getvalue()
+                except Exception:
+                    pass
+                return self._png(raw)
+            except Exception as e:
+                return self._json({"error": str(e)}, 500)
+        return self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", 0) or 0)
+        body = {}
+        if ln:
+            try:
+                body = json.loads(self.rfile.read(ln).decode())
+            except Exception:
+                pass
+        if self.path == "/activate":
+            tid = body.get("targetId")
+            if not tid:
+                return self._json({"error": "targetId 필요"}, 400)
+            try:
+                port = (PROFILE / "DevToolsActivePort").read_text().split()[0]
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/json/activate/{tid}", timeout=3)
+                return self._json({"ok": True})
+            except Exception as e:
+                return self._json({"error": str(e)}, 500)
+        if self.path == "/create":
+            name = (body.get("name") or "").strip() or f"space-{int(time.time())}"
+            with _state_lock:
+                try:
+                    cdp = CDP()
+                    ctx = cdp.call("Target.createBrowserContext")
+                    cid = ctx["browserContextId"]
+                    cdp.call("Target.createTarget", {"url": "about:blank", "browserContextId": cid})
+                except Exception as e:
+                    return self._json({"error": f"CDP: {e}"}, 500)
+                st = load_state()
+                nid = st.get("nextId", len(st.get("spaces", [])) + 1)
+                st["nextId"] = nid + 1
+                st.setdefault("spaces", []).append({
+                    "taskId": f"linux-space-{nid}",
+                    "id": nid,
+                    "name": name,
+                    "createdBy": "user",
+                    "ownership": "user",
+                    "createdAt": __import__("datetime").datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "contextId": cid,
+                    "mode": "context",
+                    "tabTargetIds": [],
+                })
+                save_state(st)
+            return self._json({"ok": True, "name": name})
+        return self._json({"error": "not found"}, 404)
+
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if __name__ == "__main__":
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"ego-bridge listening on {HOST}:{PORT}")
+    srv.serve_forever()

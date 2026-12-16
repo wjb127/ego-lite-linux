@@ -144,3 +144,9 @@ The Electron toolbar also exposes imported Chromium bookmarks and supports non-p
 Primary-tab downloads are tracked in the Electron toolbar and saved under `EGO_LITE_DOWNLOAD_DIR` when configured, or the normal user Downloads directory. Agent task-Space downloads continue to use the SDK/CDP download path.
 
 When using Electron, SDK pointer labels are reflected in the toolbar, the live control badge follows Space handoff/takeover ownership, and labeled coordinates receive a transient page-local highlight. The standalone Chromium host keeps the browser interaction contract but has no ego lite toolbar surface for that status display.
+
+## Space Switcher (standalone Chromium host)
+
+The standalone Linux host ships an optional in-browser space switcher that mirrors the ego lite app UX: a floating circular button on every page that opens a card grid of task spaces with live tab thumbnails, one-click space activation, and inline space creation. It is powered by a local bridge service (`127.0.0.1:7799`) that combines the task-space state file with CDP.
+
+See [`switcher/README.md`](switcher/README.md) for setup. Note that branded Chrome builds ignore the `--load-extension` flag entirely (measured on 159), so the switcher is distributed as a packed CRX registered via the external-extensions directory.

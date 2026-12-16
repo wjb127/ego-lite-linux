@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "ego space switcher",
+  "version": "1.0.0",
+  "description": "ego(lite) 작업공간 전환기 — 우상단 원형 버튼 + 스페이스 카드 그리드",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "background": { "service_worker": "background.js" },
+  "host_permissions": ["http://127.0.0.1:7799/*"]
+}
